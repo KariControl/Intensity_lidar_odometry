@@ -1,0 +1,64 @@
+/**:
+  ros__parameters:
+    pointcloud_topic: /mid360/points
+    imu_topic: /imu/data
+
+    frame_id_base: lidar
+    frame_id_world: io_hp_world
+
+    img_width: 1024
+    img_height: 128
+
+    theta_min: -3.14159
+    theta_max: 3.14159
+    phi_min: -0.5
+    phi_max: 0.5
+
+    # --- IOの特徴 ---
+    feature_type: sift          # or "sift"
+    max_features: 2000
+
+    deskew_enabled: false        # トンネルでヨーが少ないならOFFでも可
+    imu_buffer_duration_sec: 5.0
+
+    time_field_name: time
+    time_scale: 1.0
+
+    # --- intensity 前処理 ---
+    enable_distance_intensity_correction: true
+    intensity_distance_alpha: 2.0
+    intensity_clip_min: 0.0
+    intensity_clip_max: 5000.0
+
+    enable_ring_normalization: true   # ringが入っているLiDARならtrue推奨
+
+    # --- 外れ値除去 ---
+    enable_outlier_sor: true
+    sor_mean_k: 16
+    sor_stddev_mul_thresh: 1.0
+
+    enable_outlier_radius: false      # 必要ならON
+    radius_search: 0.5
+    radius_min_neighbors: 5
+
+    # --- 画像前処理 ---
+    enable_clahe: true
+    clahe_clip_limit: 2.0
+    clahe_tile_grid_x: 8
+    clahe_tile_grid_y: 8
+
+    enable_gaussian_blur: true
+    gaussian_kernel_size: 3
+    gaussian_sigma: 0.7
+
+    # --- 特徴マスク ---
+    enable_ground_mask: true
+    ground_mask_ratio: 0.33      # 画像下1/3を地面として除外
+
+    enable_low_texture_mask: false       # 必要に応じてtrueに
+    low_texture_window_size: 15
+    low_texture_var_threshold: 20.0
+
+    # --- デバッグ画像 ---
+    publish_debug_image: true
+    debug_image_topic: /io_hp/intensity_image
