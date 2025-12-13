@@ -125,6 +125,20 @@ OdometryNode::OdometryNode(const rclcpp::NodeOptions & options)
   low_texture_var_threshold_ =
     this->declare_parameter<double>("low_texture_var_threshold", 20.0);
 
+  range_min_ = this->declare_parameter<double>("range_min", 4.0);
+  range_max_ = this->declare_parameter<double>("range_max", 1000.0);
+
+  use_ring_field_ = this->declare_parameter<bool>("use_ring_field", false);
+
+  max_acc_= this->declare_parameter<double>("max_acc", 0.5);
+  time_const_ = this->declare_parameter<double>("time_const", 0.5);
+
+  velocity_window_size_ = this->declare_parameter("velocity_window_size", 3);
+
+  use_median_filter_ = this->declare_parameter<bool>("use_median_filter", true);
+  use_rate_limter_ = this->declare_parameter<bool>("use_rate_limter", true);
+
+
   // ==== サブスクライバ ====
   cloud_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
     pointcloud_topic_, rclcpp::SensorDataQoS(),
@@ -212,7 +226,19 @@ void OdometryNode::convertRosMsgToPcl(
   sensor_msgs::PointCloud2ConstIterator<float> iter_y(msg, "y");
   sensor_msgs::PointCloud2ConstIterator<float> iter_z(msg, "z");
 
-  std::unique_ptr<sensor_msgs::PointCloud2ConstIterator<float>> iter_intensity;
+  uint8_t intensity_datatype = 0;
+  for (const auto & field : msg.fields) {
+    if (field.name == "intensity") {
+      intensity_datatype = field.datatype;
+    }
+  }
+
+  // intensity iterator（datatypeで切替）
+  std::unique_ptr<sensor_msgs::PointCloud2ConstIterator<uint8_t>>  iter_i_u8;
+  std::unique_ptr<sensor_msgs::PointCloud2ConstIterator<uint16_t>> iter_i_u16;
+  std::unique_ptr<sensor_msgs::PointCloud2ConstIterator<float>>    iter_i_f32;
+  std::unique_ptr<sensor_msgs::PointCloud2ConstIterator<double>>   iter_i_f64;
+
   std::unique_ptr<sensor_msgs::PointCloud2ConstIterator<double>> iter_time_double;
   std::unique_ptr<sensor_msgs::PointCloud2ConstIterator<float>> iter_time_float;
 
@@ -220,10 +246,22 @@ void OdometryNode::convertRosMsgToPcl(
   std::unique_ptr<sensor_msgs::PointCloud2ConstIterator<float>> iter_ring_float;
 
   if (has_intensity) {
-    iter_intensity.reset(
-      new sensor_msgs::PointCloud2ConstIterator<float>(msg, "intensity"));
+    try {
+      if (intensity_datatype == sensor_msgs::msg::PointField::UINT8) {
+        iter_i_u8.reset(new sensor_msgs::PointCloud2ConstIterator<uint8_t>(msg, "intensity"));
+      } else if (intensity_datatype == sensor_msgs::msg::PointField::UINT16) {
+        iter_i_u16.reset(new sensor_msgs::PointCloud2ConstIterator<uint16_t>(msg, "intensity"));
+      } else if (intensity_datatype == sensor_msgs::msg::PointField::FLOAT32) {
+        iter_i_f32.reset(new sensor_msgs::PointCloud2ConstIterator<float>(msg, "intensity"));
+      } else if (intensity_datatype == sensor_msgs::msg::PointField::FLOAT64) {
+        iter_i_f64.reset(new sensor_msgs::PointCloud2ConstIterator<double>(msg, "intensity"));
+      } else {
+        has_intensity = false;
+      }
+    } catch (...) {
+      has_intensity = false;
+    }
   }
-
   if (has_time) {
     try {
       iter_time_double.reset(
@@ -259,12 +297,15 @@ void OdometryNode::convertRosMsgToPcl(
     p.z = *iter_z;
 
     if (has_intensity) {
-      p.intensity = **iter_intensity;
-      ++(*iter_intensity);
+      double val = 0.0;
+      if (iter_i_u8)  { val = static_cast<double>(**iter_i_u8);  ++(*iter_i_u8);  }
+      else if (iter_i_u16) { val = static_cast<double>(**iter_i_u16); ++(*iter_i_u16); }
+      else if (iter_i_f32) { val = static_cast<double>(**iter_i_f32); ++(*iter_i_f32); }
+      else  if (iter_i_f64) { val = static_cast<double>(**iter_i_f64); ++(*iter_i_f64); }
+      p.intensity = static_cast<float>(val);
     } else {
       p.intensity = 0.0f;
     }
-
     if (has_time) {
       double t_raw = 0.0;
       if (iter_time_double) {
@@ -333,6 +374,42 @@ void OdometryNode::applyOutlierFilters(pcl::PointCloud<PointXYZIRT>::Ptr & cloud
     cloud.swap(filtered);
   }
 }
+
+
+void OdometryNode::applyRangeFilter(
+  pcl::PointCloud<PointXYZIRT>::Ptr & cloud,
+  double range_min,
+  double range_max)
+{
+  if (!cloud || cloud->empty()) {
+    return;
+  }
+
+  pcl::PointCloud<PointXYZIRT>::Ptr filtered(new pcl::PointCloud<PointXYZIRT>());
+  filtered->reserve(cloud->size());
+
+  double rmin2 = range_min * range_min;
+  double rmax2 = range_max * range_max;
+
+  for (const auto & p : *cloud) {
+    double x = static_cast<double>(p.x);
+    double y = static_cast<double>(p.y);
+    double z = static_cast<double>(p.z);
+    double r2 = x * x + y * y + z * z;
+
+    if (r2 < rmin2 || r2 > rmax2) {
+      continue;  // 範囲外は捨てる
+    }
+    filtered->push_back(p);
+  }
+
+  filtered->width = static_cast<std::uint32_t>(filtered->size());
+  filtered->height = 1;
+  filtered->is_dense = false;
+
+  cloud.swap(filtered);
+}
+
 
 // ==== radiometric 補正 (I * r^alpha + ring正規化 + クリップ) ====
 void OdometryNode::radiometricCorrection(pcl::PointCloud<PointXYZIRT>::Ptr & cloud)
@@ -415,66 +492,60 @@ void OdometryNode::radiometricCorrection(pcl::PointCloud<PointXYZIRT>::Ptr & clo
 void OdometryNode::buildRangeIntensityImage(
   const pcl::PointCloud<PointXYZIRT>::Ptr & cloud,
   cv::Mat & range_img,
-  cv::Mat & intensity_img)
+  cv::Mat & intensity_img,
+  cv::Mat & xyz_img)
 {
   range_img = cv::Mat(img_height_, img_width_, CV_32FC1, cv::Scalar(0));
   intensity_img = cv::Mat(img_height_, img_width_, CV_32FC1, cv::Scalar(0));
+  xyz_img = cv::Mat(img_height_, img_width_, CV_32FC3, cv::Scalar(0,0,0));
 
   const double theta_range = theta_max_ - theta_min_;
   const double phi_range   = phi_max_   - phi_min_;
 
   for (const auto & p : *cloud) {
-    double x = static_cast<double>(p.x);
-    double y = static_cast<double>(p.y);
-    double z = static_cast<double>(p.z);
-
-    double r = std::sqrt(x * x + y * y + z * z);
-    if (r <= 0.0) {
-      continue;
-    }
+    double x = p.x, y = p.y, z = p.z;
+    double r = std::sqrt(x*x+y*y+z*z);
+    if (r <= 0.0) continue;
 
     double theta = std::atan2(y, x);
-    double phi   = std::atan2(z, std::sqrt(x * x + y * y));
+    if (theta < theta_min_ || theta > theta_max_) continue;
 
-    if (theta < theta_min_ || theta > theta_max_ ||
-        phi   < phi_min_   || phi   > phi_max_)
-    {
-      continue;
+    int u = static_cast<int>(std::round((theta - theta_min_) / theta_range * (img_width_ - 1)));
+
+    int v = 0;
+    if (use_ring_field_ && has_ring_field_) {
+      int ring = std::clamp(static_cast<int>(p.ring), 0, img_height_ - 1);
+      v = ring; // 必要なら上下反転: v = (img_height_-1) - ring;
+    } else {
+      double phi = std::atan2(z, std::sqrt(x*x+y*y));
+      if (phi < phi_min_ || phi > phi_max_) continue;
+      v = static_cast<int>(std::round((phi - phi_min_) / phi_range * (img_height_ - 1)));
     }
 
-    double u_f = (theta - theta_min_) / theta_range * (img_width_ - 1);
-    double v_f = (phi   - phi_min_)   / phi_range   * (img_height_ - 1);
-
-    int u = static_cast<int>(std::round(u_f));
-    int v = static_cast<int>(std::round(v_f));
-
-    if (u < 0 || u >= img_width_ || v < 0 || v >= img_height_) {
-      continue;
-    }
+    if (u < 0 || u >= img_width_ || v < 0 || v >= img_height_) continue;
 
     float & r_cell = range_img.at<float>(v, u);
     float & i_cell = intensity_img.at<float>(v, u);
+    cv::Vec3f & xyz = xyz_img.at<cv::Vec3f>(v, u);
 
-    // 手前優先
     if (r_cell == 0.0f || r < r_cell) {
       r_cell = static_cast<float>(r);
       i_cell = p.intensity;
+      xyz[0] = static_cast<float>(x);
+      xyz[1] = static_cast<float>(y);
+      xyz[2] = static_cast<float>(z);
     }
   }
 
-  // 強度画像を 0-255 に正規化
-  double min_val, max_val;
-  cv::minMaxLoc(intensity_img, &min_val, &max_val);
-  if (max_val <= min_val) {
-    max_val = min_val + 1.0;
-  }
-  cv::Mat intensity_norm;
+  double denom = std::max(1e-6, intensity_clip_max_ - intensity_clip_min_);
+  cv::Mat img8u;
   intensity_img.convertTo(
-    intensity_norm, CV_8UC1,
-    255.0 / (max_val - min_val),
-    -min_val * 255.0 / (max_val - min_val));
-  intensity_img = intensity_norm;
+    img8u, CV_8UC1,
+    255.0 / denom,
+    -intensity_clip_min_ * 255.0 / denom);
+  intensity_img = img8u;
 }
+
 
 // ==== 強度画像前処理 (CLAHE + GaussianBlur) ====
 void OdometryNode::preprocessIntensityImage(cv::Mat & intensity_img)
@@ -705,7 +776,7 @@ void OdometryNode::matchFeatures(
   std::vector<std::vector<cv::DMatch>> knn_matches;
   matcher.knnMatch(desc_prev, desc_curr, knn_matches, 2);
 
-  const float ratio_thresh = 0.7f;
+  const float ratio_thresh = 0.85f;
   for (const auto & m_pair : knn_matches) {
     if (m_pair.size() < 2) {
       continue;
@@ -749,7 +820,7 @@ void OdometryNode::refineMatchesWithLK(
     curr_pts_init.emplace_back(kp_curr.pt);
   }
 
-  std::vector<cv::Point2f> curr_pts_refined;
+  std::vector<cv::Point2f> curr_pts_refined = curr_pts_init;
   std::vector<unsigned char> status;
   std::vector<float> err;
 
@@ -757,9 +828,9 @@ void OdometryNode::refineMatchesWithLK(
     prev_intensity, curr_intensity,
     prev_pts, curr_pts_refined,
     status, err,
-    cv::Size(21, 21), 3,
+    cv::Size(21,21), 3,
     cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 1e-3),
-    0, 1e-4);
+    cv::OPTFLOW_USE_INITIAL_FLOW, 1e-4);
 
   for (std::size_t i = 0; i < matches_in.size(); ++i) {
     if (!status[i]) {
@@ -774,7 +845,7 @@ void OdometryNode::refineMatchesWithLK(
       continue;
     }
 
-    if (!err.empty() && err[i] > 20.0f) {
+    if (!err.empty() && err[i] > 100.0f) {
       continue;
     }
 
@@ -783,6 +854,51 @@ void OdometryNode::refineMatchesWithLK(
     refined_curr_pts.push_back(p_curr);
   }
 }
+
+static bool findXYZ(const cv::Mat& xyz_img, int u, int v, int win, Eigen::Vector3d& xyz)
+{
+  for (int dv=-win; dv<=win; ++dv) {
+    for (int du=-win; du<=win; ++du) {
+      int uu=u+du, vv=v+dv;
+      if (uu<0 || uu>=xyz_img.cols || vv<0 || vv>=xyz_img.rows) continue;
+      const cv::Vec3f p = xyz_img.at<cv::Vec3f>(vv, uu);
+      if (p[0]!=0.0f || p[1]!=0.0f || p[2]!=0.0f) {
+        xyz = Eigen::Vector3d(p[0], p[1], p[2]);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool OdometryNode::backProjectCorrespondencesTo3D(
+  const std::vector<cv::Point2f> & prev_pts,
+  const std::vector<cv::Point2f> & curr_pts,
+  const cv::Mat & prev_xyz_img,
+  const cv::Mat & curr_xyz_img,
+  std::vector<Eigen::Vector3d> & prev_3d,
+  std::vector<Eigen::Vector3d> & curr_3d)
+{
+  prev_3d.clear(); curr_3d.clear();
+  if (prev_xyz_img.empty() || curr_xyz_img.empty()) return false;
+  if (prev_pts.size() != curr_pts.size()) return false;
+
+  for (size_t i=0; i<prev_pts.size(); ++i) {
+    int up = (int)std::round(prev_pts[i].x);
+    int vp = (int)std::round(prev_pts[i].y);
+    int uc = (int)std::round(curr_pts[i].x);
+    int vc = (int)std::round(curr_pts[i].y);
+
+    Eigen::Vector3d p3, c3;
+    if (!findXYZ(prev_xyz_img, up, vp, 3, p3)) continue;
+    if (!findXYZ(curr_xyz_img, uc, vc, 3, c3)) continue;
+
+    prev_3d.push_back(p3);
+    curr_3d.push_back(c3);
+  }
+  return prev_3d.size() >= 6;
+}
+
 
 // ==== 2D画素 → 3Dバックプロジェクション ====
 bool OdometryNode::backProjectPointsTo3D(
@@ -807,9 +923,8 @@ bool OdometryNode::backProjectPointsTo3D(
     }
 
     float r = range_img.at<float>(v, u);
-    if (r <= 0.0f) {
-      continue;
-    }
+    if (r <= 0.0f) r = findValidRange(range_img, u, v, 2);
+    if (r <= 0.0f) continue;
 
     double u_norm = (static_cast<double>(u) + 0.5) / static_cast<double>(img_width_);
     double v_norm = (static_cast<double>(v) + 0.5) / static_cast<double>(img_height_);
@@ -839,7 +954,7 @@ bool OdometryNode::estimateMotionUmeyama(
   rmse = 1e6;
 
   std::size_t N = std::min(pts_prev.size(), pts_curr.size());
-  if (N < 6) {
+  if (N < 3) {
     return false;
   }
 
@@ -866,13 +981,13 @@ bool OdometryNode::estimateMotionUmeyama(
   Eigen::Matrix3d U = svd.matrixU();
   Eigen::Matrix3d V = svd.matrixV();
 
-  if (U.determinant() * V.determinant() < 0.0) {
-    Eigen::Matrix3d diag = Eigen::Matrix3d::Identity();
-    diag(2, 2) = -1.0;
-    U = U * diag;
+  Eigen::Matrix3d R = Eigen::Matrix3d::Identity();
+  Eigen::Matrix3d D = Eigen::Matrix3d::Identity();
+  if ((U * V.transpose()).determinant() < 0.0) {
+    D(2,2) = -1.0;
   }
+  R = U * D * V.transpose();
 
-  Eigen::Matrix3d R = U * V.transpose();
   Eigen::Vector3d t = mu_prev - R * mu_curr;
 
   T_prev_curr.setIdentity();
@@ -890,6 +1005,160 @@ bool OdometryNode::estimateMotionUmeyama(
   return true;
 }
 
+bool OdometryNode::estimateMotionUmeyamaRansac(
+  const std::vector<Eigen::Vector3d> & pts_prev,
+  const std::vector<Eigen::Vector3d> & pts_curr,
+  Eigen::Matrix4d & T_prev_curr,
+  double & rmse)
+{
+  T_prev_curr = Eigen::Matrix4d::Identity();
+  rmse = 1e6;
+
+  // 対応点数
+  const std::size_t N = std::min(pts_prev.size(), pts_curr.size());
+  if (N < 6) {
+    // RANSAC 以前にそもそも点が少なすぎる
+    return false;
+  }
+
+  // RANSAC パラメータ（必要ならあとでパラメータ化）
+  const int max_iterations = 200;      // イテレーション回数
+  const int sample_size    = 6;        // 1回あたりのサンプル点数
+  const double inlier_thresh = 1.0;   // [m] 誤差閾値（要チューニング）
+  const double min_inlier_ratio = 0.2; // 全体の 20% 以上がインライアでないと採用しない
+
+  // 乱数生成器
+  static thread_local std::mt19937 rng(std::random_device{}());
+  std::uniform_int_distribution<std::size_t> dist(0, N - 1);
+
+  std::size_t best_inlier_count = 0;
+  Eigen::Matrix4d best_T = Eigen::Matrix4d::Identity();
+  double best_rmse = 1e6;
+  std::vector<std::size_t> best_inlier_indices;
+
+  // ---- RANSAC ループ ----
+  for (int iter = 0; iter < max_iterations; ++iter) {
+    // 1) ランダムに sample_size 個のインデックスを選ぶ（重複なし）
+    std::vector<std::size_t> sample_indices;
+    sample_indices.reserve(sample_size);
+    while (sample_indices.size() < static_cast<std::size_t>(sample_size)) {
+      std::size_t idx = dist(rng);
+      bool exists = false;
+      for (std::size_t j = 0; j < sample_indices.size(); ++j) {
+        if (sample_indices[j] == idx) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        sample_indices.push_back(idx);
+      }
+    }
+
+    // 2) サンプルから一時的な対応点セットを作る
+    std::vector<Eigen::Vector3d> sample_prev;
+    std::vector<Eigen::Vector3d> sample_curr;
+    sample_prev.reserve(sample_size);
+    sample_curr.reserve(sample_size);
+
+    for (std::size_t idx : sample_indices) {
+      sample_prev.push_back(pts_prev[idx]);
+      sample_curr.push_back(pts_curr[idx]);
+    }
+
+    // 3) サンプルだけで Umeyama による仮の SE(3) を求める
+    Eigen::Matrix4d T_model = Eigen::Matrix4d::Identity();
+    double rmse_model = 0.0;
+    if (!estimateMotionUmeyama(sample_prev, sample_curr, T_model, rmse_model)) {
+      continue;  // サンプルが退化していた場合はスキップ
+    }
+
+    Eigen::Matrix3d R_model = T_model.block<3,3>(0,0);
+    Eigen::Vector3d t_model = T_model.block<3,1>(0,3);
+
+    // 4) 全対応点に対して誤差を計算し、インライアを数える
+    std::size_t inlier_count = 0;
+    double e2_sum = 0.0;
+    std::vector<std::size_t> inlier_indices;
+    inlier_indices.reserve(N);
+
+    for (std::size_t i = 0; i < N; ++i) {
+      const Eigen::Vector3d & p = pts_prev[i];
+      const Eigen::Vector3d & q = pts_curr[i];
+
+      Eigen::Vector3d p_est = R_model * q + t_model;
+      Eigen::Vector3d diff = p - p_est;
+      double dist_norm = diff.norm();
+
+      if (dist_norm < inlier_thresh) {
+        ++inlier_count;
+        e2_sum += diff.squaredNorm();
+        inlier_indices.push_back(i);
+      }
+    }
+
+    if (inlier_count == 0) {
+      continue;
+    }
+
+    double rmse_inliers = std::sqrt(e2_sum / static_cast<double>(inlier_count));
+
+    // 5) ベストモデルの更新
+    if (inlier_count > best_inlier_count ||
+        (inlier_count == best_inlier_count && rmse_inliers < best_rmse))
+    {
+      best_inlier_count = inlier_count;
+      best_rmse = rmse_inliers;
+      best_T = T_model;
+      best_inlier_indices.swap(inlier_indices);
+    }
+  }
+
+  // ---- ベストモデルの検査 ----
+  if (best_inlier_count == 0) {
+    // まったくモデルが見つからなかった
+    return false;
+  }
+
+  double inlier_ratio =
+    static_cast<double>(best_inlier_count) / static_cast<double>(N);
+
+  if (inlier_ratio < min_inlier_ratio) {
+    // インライア率が低すぎるので信用しない
+    RCLCPP_WARN(
+      this->get_logger(),
+      "RANSAC Umeyama: inlier ratio too small (%.2f), N=%zu, inliers=%zu",
+      inlier_ratio, N, best_inlier_count);
+    return false;
+  }
+
+  // ---- インライアだけで最終 Umeyama をかけ直す ----
+  std::vector<Eigen::Vector3d> inlier_prev;
+  std::vector<Eigen::Vector3d> inlier_curr;
+  inlier_prev.reserve(best_inlier_count);
+  inlier_curr.reserve(best_inlier_count);
+
+  for (std::size_t idx : best_inlier_indices) {
+    inlier_prev.push_back(pts_prev[idx]);
+    inlier_curr.push_back(pts_curr[idx]);
+  }
+
+  Eigen::Matrix4d T_refined = Eigen::Matrix4d::Identity();
+  double rmse_refined = 0.0;
+  if (!estimateMotionUmeyama(inlier_prev, inlier_curr, T_refined, rmse_refined)) {
+    // まさかの失敗時はベストモデルをそのまま使う
+    T_prev_curr = best_T;
+    rmse = best_rmse;
+    return true;
+  }
+
+  T_prev_curr = T_refined;
+  rmse = rmse_refined;
+  return true;
+}
+
+
+
 // ==== yaw 抽出 ====
 double OdometryNode::rotationMatrixToYaw(const Eigen::Matrix3d & R) const
 {
@@ -901,7 +1170,8 @@ void OdometryNode::publishTwist(
   const rclcpp::Time & stamp,
   const Eigen::Matrix4d & T_prev_curr,
   double dt,
-  double rmse)
+  double rmse,
+  double v)
 {
   geometry_msgs::msg::TwistWithCovarianceStamped msg;
   msg.header.stamp = stamp;
@@ -918,15 +1188,12 @@ void OdometryNode::publishTwist(
     Eigen::Vector3d t = T_prev_curr.block<3, 1>(0, 3);
     Eigen::Matrix3d R = T_prev_curr.block<3, 3>(0, 0);
     double yaw = rotationMatrixToYaw(R);
+    double yawrate = yaw/dt;
 
-    double vx = t.x() / dt;
-    double vy = t.y() / dt;
-    double vz = t.z() / dt;
-    double yawrate = yaw / dt;
 
-    msg.twist.twist.linear.x = vx;
-    msg.twist.twist.linear.y = vy;
-    msg.twist.twist.linear.z = vz;
+    msg.twist.twist.linear.x = v;
+    msg.twist.twist.linear.y = 0.0;
+    msg.twist.twist.linear.z = 0.0;
     msg.twist.twist.angular.x = 0.0;
     msg.twist.twist.angular.y = 0.0;
     msg.twist.twist.angular.z = yawrate;
@@ -1016,6 +1283,70 @@ void OdometryNode::publishDebugImage(
   debug_image_pub_->publish(*cv_img.toImageMsg());
 }
 
+double OdometryNode::postprocess(const Eigen::Matrix4d & T_prev_curr,double dt)
+{
+    Eigen::Vector3d t = T_prev_curr.block<3, 1>(0, 3);
+
+    double vx = t.x() / dt;
+    double vy = t.y() / dt;
+    double vz = t.z() / dt;
+    double velocity_lidar;
+
+    velocity_lidar=sqrt(vx*vx+vy*vy+vz*vz);//前回の点群受信からの移動距離計算
+
+    // median filter
+    if(use_median_filter_)
+    {
+        velocity_buffer_.push_back(velocity_lidar);
+        if (velocity_buffer_.size() > velocity_window_size_)
+        {
+            velocity_buffer_.pop_front();
+        }
+
+        // バッファから中央値をnth_elementで計算
+        if(velocity_buffer_.size()==1)
+        {
+            velocity_lidar=velocity_lidar;// 移動距離からLiDAR点群速度を計算
+        }
+        else
+        {
+            std::vector<double> vel_tmp(velocity_buffer_.begin(), velocity_buffer_.end());
+            size_t mid_vel = vel_tmp.size() / 2;
+            std::nth_element(vel_tmp.begin(), vel_tmp.begin() + mid_vel, vel_tmp.end());
+            double median_vel;
+            if (vel_tmp.size() % 2 == 1) {
+                median_vel = vel_tmp[mid_vel];
+            } else {
+                // 偶数の場合は下側最大値とmidの平均
+                auto max_low_vel = *std::max_element(vel_tmp.begin(), vel_tmp.begin() + mid_vel);
+                median_vel = (vel_tmp[mid_vel] + max_low_vel) / 2.0;
+            }
+            velocity_lidar=median_vel;
+            RCLCPP_INFO(this->get_logger(), "instance=%.4f, median=%.4f", velocity_lidar, velocity_lidar);
+        }
+    }
+    else
+    {
+        velocity_lidar=velocity_lidar;// 移動距離からLiDAR点群速度を計算
+    }
+
+    if(use_rate_limter_)
+    {
+      double acc=(velocity_lidar - velocity_lidar_temp_)/dt;
+      if(std::abs(acc)>max_acc_)
+      {
+          double sgn=1.0;
+          if(acc<0.0) sgn=-1.0;
+          velocity_lidar=velocity_lidar_temp_+sgn*max_acc_*dt;
+      }
+    }
+    velocity_lidar = low_pass(velocity_lidar_temp_ ,velocity_lidar, dt, time_const_);
+
+    velocity_lidar_temp_=velocity_lidar;
+
+    return velocity_lidar;
+}
+
 // ==== メインコールバック ====
 void OdometryNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
 {
@@ -1030,6 +1361,7 @@ void OdometryNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr 
 
   // 0) 外れ値除去（オプション）
   applyOutlierFilters(cloud);
+  applyRangeFilter(cloud, range_min_, range_max_);
 
   // 1) デスキュー（deskew_enabled_ が false なら何もしない）
   deskewPointCloud(cloud, stamp);
@@ -1038,10 +1370,10 @@ void OdometryNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr 
   radiometricCorrection(cloud);
 
   // 3) Range & Intensity 画像
-  cv::Mat range_img, intensity_img;
-  buildRangeIntensityImage(cloud, range_img, intensity_img);
+  cv::Mat range_img, intensity_img, xyz_img;
+  buildRangeIntensityImage(cloud, range_img, intensity_img, xyz_img);
 
-  // 3.5) 画像前処理 (CLAHE + Blur)
+// 3.5) 画像前処理 (CLAHE + Blur)
   preprocessIntensityImage(intensity_img);
 
   // ★ デバッグ用に publish
@@ -1059,10 +1391,11 @@ void OdometryNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr 
     prev_keypoints_ = keypoints_curr;
     prev_descriptors_ = descriptors_curr.clone();
     has_prev_ = true;
+    prev_xyz_img_ = xyz_img;
 
     T_world_prev_ = Eigen::Matrix4d::Identity();
     Eigen::Matrix4d T_id = Eigen::Matrix4d::Identity();
-    publishTwist(stamp, T_id, 1.0, 100.0);
+    publishTwist(stamp, T_id, 1.0, 100.0,velocity_lidar_temp_);
     publishOdometry(stamp);
 
     RCLCPP_INFO(this->get_logger(), "Initialized first frame for HP-IO.");
@@ -1081,7 +1414,7 @@ void OdometryNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr 
   if (matches_initial.size() < 10) {
     RCLCPP_WARN(this->get_logger(), "Too few initial matches: %zu", matches_initial.size());
     Eigen::Matrix4d T_id = Eigen::Matrix4d::Identity();
-    publishTwist(stamp, T_id, dt, 100.0);
+    publishTwist(stamp, T_id, dt, 100.0,velocity_lidar_temp_);
     return;
   }
 
@@ -1099,20 +1432,23 @@ void OdometryNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr 
   if (matches_refined.size() < 10) {
     RCLCPP_WARN(this->get_logger(), "Too few refined matches: %zu", matches_refined.size());
     Eigen::Matrix4d T_id = Eigen::Matrix4d::Identity();
-    publishTwist(stamp, T_id, dt, 100.0);
+    publishTwist(stamp, T_id, dt, 100.0, velocity_lidar_temp_);
     return;
   }
 
   // 7) 2D → 3D バックプロジェクション
   std::vector<Eigen::Vector3d> pts_prev_3d;
   std::vector<Eigen::Vector3d> pts_curr_3d;
-  bool ok_prev = backProjectPointsTo3D(prev_pts_refined, prev_range_img_, pts_prev_3d);
-  bool ok_curr = backProjectPointsTo3D(curr_pts_refined, range_img, pts_curr_3d);
+  bool ok = backProjectCorrespondencesTo3D(
+    prev_pts_refined, curr_pts_refined,
+    prev_xyz_img_, xyz_img,
+    pts_prev_3d, pts_curr_3d);
 
-  if (!ok_prev || !ok_curr) {
+
+  if (!ok) {
     RCLCPP_WARN(this->get_logger(), "Back-projection failed.");
     Eigen::Matrix4d T_id = Eigen::Matrix4d::Identity();
-    publishTwist(stamp, T_id, dt, 100.0);
+    publishTwist(stamp, T_id, dt, 100.0, velocity_lidar_temp_);
     return;
   }
 
@@ -1120,27 +1456,32 @@ void OdometryNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr 
   if (N < 6) {
     RCLCPP_WARN(this->get_logger(), "Too few 3D correspondences: %zu", N);
     Eigen::Matrix4d T_id = Eigen::Matrix4d::Identity();
-    publishTwist(stamp, T_id, dt, 100.0);
+    publishTwist(stamp, T_id, dt, 100.0, velocity_lidar_temp_);
     return;
   }
 
   pts_prev_3d.resize(N);
   pts_curr_3d.resize(N);
 
-  // 8) Umeyama で SE(3)
+  // 8) RANSAC + Umeyama で SE(3)
   Eigen::Matrix4d T_prev_curr = Eigen::Matrix4d::Identity();
   double rmse = 1e6;
-  bool ok_est = estimateMotionUmeyama(pts_prev_3d, pts_curr_3d, T_prev_curr, rmse);
+  bool ok_est = estimateMotionUmeyamaRansac(pts_prev_3d, pts_curr_3d, T_prev_curr, rmse);
 
   if (!ok_est) {
     RCLCPP_WARN(this->get_logger(), "Umeyama estimation failed.");
     Eigen::Matrix4d T_id = Eigen::Matrix4d::Identity();
-    publishTwist(stamp, T_id, dt, 100.0);
+    publishTwist(stamp, T_id, dt, 1000000.0, velocity_lidar_temp_);
     return;
   }
 
+  RCLCPP_INFO(this->get_logger(), "Success intensity 0dometry estimation.");
+
   // 9) Twist & Odometry 出力
-  publishTwist(stamp, T_prev_curr, dt, rmse);
+
+  double velocity = postprocess(T_prev_curr, dt);
+
+  publishTwist(stamp, T_prev_curr, dt, rmse, velocity);
 
   // world←curr = (world←prev) * (prev←curr)
   T_world_prev_ = T_world_prev_ * T_prev_curr;
@@ -1152,6 +1493,30 @@ void OdometryNode::cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr 
   prev_intensity_img_ = intensity_img;
   prev_keypoints_ = keypoints_curr;
   prev_descriptors_ = descriptors_curr.clone();
+  prev_xyz_img_ = xyz_img;
+  prev_velocity_ = velocity;
 }
+float OdometryNode::findValidRange(const cv::Mat& range_img, int u, int v, int win)
+{
+  float best_r = 0.0f;
+  for (int dv = -win; dv <= win; ++dv) {
+    for (int du = -win; du <= win; ++du) {
+      int uu = u + du, vv = v + dv;
+      if (uu < 0 || uu >= range_img.cols || vv < 0 || vv >= range_img.rows) continue;
+      float r = range_img.at<float>(vv, uu);
+      if (r > 0.0f && (best_r == 0.0f || r < best_r)) best_r = r; // 手前優先
+    }
+  }
+  return best_r;
+}
+double OdometryNode::low_pass(double y,double u,double dt,double time_constant)
+{
+    double alpha = std::exp(-dt / time_constant);
+    double filtered=y;
+    filtered = alpha * filtered + (1.0 - alpha) * u;
+
+    return filtered;
+}
+
 
 }  // namespace intensity_lidar_odometry

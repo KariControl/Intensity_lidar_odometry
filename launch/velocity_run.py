@@ -23,7 +23,7 @@ def generate_launch_description():
         executable='intensity_lidar_odometry',
         name='intensity_lidar_odometry',
         output='screen',
-#        remappings=[('points_raw', '/velodyne_points'), ('imu_raw','/imu/data_raw'), ('steering','/ackermann_drive'), ('lidar_velocity','/lidar_velocity')],
+        remappings=[('/io_hp_twist', '/intensity_velocity'), ('/io_hp_odom','/intensity_odom')],
         parameters=[params_file], 
     )
 

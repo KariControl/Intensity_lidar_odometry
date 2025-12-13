@@ -7,6 +7,7 @@
 #include <deque>
 #include <mutex>
 #include <cstdint>
+#include <random>
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
@@ -82,6 +83,9 @@ private:
 
   // ==== 外れ値除去 ====
   void applyOutlierFilters(pcl::PointCloud<PointXYZIRT>::Ptr & cloud);
+  void applyRangeFilter(pcl::PointCloud<PointXYZIRT>::Ptr & cloud,
+    double range_min,
+    double range_max);
 
   // ==== radiometric補正（距離補正 + ring正規化 + クリップ） ====
   void radiometricCorrection(pcl::PointCloud<PointXYZIRT>::Ptr & cloud);
@@ -90,8 +94,8 @@ private:
   void buildRangeIntensityImage(
     const pcl::PointCloud<PointXYZIRT>::Ptr & cloud,
     cv::Mat & range_img,
-    cv::Mat & intensity_img);
-
+    cv::Mat & intensity_img,
+    cv::Mat & xyz_img);
   // ==== 強度画像の前処理（CLAHE, Blur） ====
   void preprocessIntensityImage(cv::Mat & intensity_img);
 
@@ -137,6 +141,15 @@ private:
     const cv::Mat & range_img,
     std::vector<Eigen::Vector3d> & pts_3d);
 
+  bool backProjectCorrespondencesTo3D(
+    const std::vector<cv::Point2f> & prev_pts,
+    const std::vector<cv::Point2f> & curr_pts,
+    const cv::Mat & prev_range,
+    const cv::Mat & curr_range,
+    std::vector<Eigen::Vector3d> & prev_3d,
+    std::vector<Eigen::Vector3d> & curr_3d);
+
+
   // ==== 3D対応からSE(3)推定 ====
   bool estimateMotionUmeyama(
     const std::vector<Eigen::Vector3d> & pts_prev,
@@ -144,12 +157,22 @@ private:
     Eigen::Matrix4d & T_prev_curr,
     double & rmse);
 
+  bool estimateMotionUmeyamaRansac(
+    const std::vector<Eigen::Vector3d> & pts_prev,
+    const std::vector<Eigen::Vector3d> & pts_curr,
+    Eigen::Matrix4d & T_prev_curr,
+    double & rmse);
+
+  float findValidRange(const cv::Mat& range_img, int u, int v, int win);
+
+
   // ==== 出力 ====
   void publishTwist(
     const rclcpp::Time & stamp,
     const Eigen::Matrix4d & T_prev_curr,
     double dt,
-    double rmse);
+    double rmse,
+    double v);
 
   void publishOdometry(const rclcpp::Time & stamp);
 
@@ -157,6 +180,10 @@ private:
   void publishDebugImage(const rclcpp::Time & stamp, const cv::Mat & intensity_img);
 
   double rotationMatrixToYaw(const Eigen::Matrix3d & R) const;
+
+  double postprocess(const Eigen::Matrix4d & T_prev_curr,double dt);
+
+   double low_pass(double y,double u,double dt,double time_constant);
 
   // ==== 内部状態 ====
   bool has_prev_;
@@ -166,6 +193,7 @@ private:
   cv::Mat prev_intensity_img_;  // CV_8UC1
   std::vector<cv::KeyPoint> prev_keypoints_;
   cv::Mat prev_descriptors_;
+  cv::Mat prev_xyz_img_;  // CV_32FC3  (x,y,z)
 
   Eigen::Matrix4d T_world_prev_;  // world←prev 累積Pose
 
@@ -186,6 +214,9 @@ private:
   double theta_max_;
   double phi_min_;
   double phi_max_;
+
+  double range_min_;
+  double range_max_;
 
   double intensity_clip_min_;
   double intensity_clip_max_;
@@ -246,7 +277,18 @@ private:
   int low_texture_window_size_;
   double low_texture_var_threshold_;
 
-  // ==== ROS I/F ====
+  bool use_ring_field_;
+
+  double max_acc_;
+  std::deque<double> velocity_buffer_;
+  double velocity_lidar_temp_;
+  size_t velocity_window_size_;
+  bool use_median_filter_;
+  bool use_rate_limter_;
+  double prev_velocity_;
+  double time_const_;
+
+    // ==== ROS I/F ====
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   rclcpp::Publisher<geometry_msgs::msg::TwistWithCovarianceStamped>::SharedPtr twist_pub_;
