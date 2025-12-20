@@ -1,6 +1,6 @@
 ROS 2 intensity_lidar_odometry for robot velocity
 =======================
-![ChatGPT Image 2025年12月20日 21_54_38](https://github.com/user-attachments/assets/add8c240-647d-4b7c-9d38-904cdbf4918f)
+<img width="1536" height="1024" alt="ChatGPT Image 2025年12月20日 22_32_38" src="https://github.com/user-attachments/assets/4a20ae33-fdd2-4f24-813d-478a46b3adfd" />
 
 
 ROS 2 package for motion and speed estimation using LiDAR intensity images.
