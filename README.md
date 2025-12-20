@@ -1,5 +1,7 @@
-intensity_lidar_odometry
+ROS 2 intensity_lidar_odometry for robot velocity
 =======================
+![ChatGPT Image 2025年12月20日 21_54_38](https://github.com/user-attachments/assets/add8c240-647d-4b7c-9d38-904cdbf4918f)
+
 
 ROS 2 package for motion and speed estimation using LiDAR intensity images.
 It converts a point cloud into range/intensity images, extracts features (SIFT or AKAZE),
@@ -7,6 +9,11 @@ matches them between consecutive frames, back-projects correspondences to 3D, an
 the rigid transform with RANSAC + Umeyama (SE(3)). Forward speed is computed from translation
 magnitude and stabilized by post-processing (median filter, acceleration rate limiter,
 low-pass filter, and IMU-variance-based stop detection).
+
+Algorithm Overview
+-----------
+<img width="2962" height="1465" alt="image" src="https://github.com/user-attachments/assets/cd44c700-082b-46e9-b057-e20e4a335e62" />
+
 
 Highlights
 ----------
