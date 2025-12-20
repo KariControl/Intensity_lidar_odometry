@@ -14,6 +14,12 @@ Algorithm Overview
 -----------
 <img width="2962" height="1465" alt="image" src="https://github.com/user-attachments/assets/cd44c700-082b-46e9-b057-e20e4a335e62" />
 
+Requirements
+-----------
+- Ubuntu 24.04
+- ROS 2 Jazzy
+- OpenCV (SIFT may require OpenCV build with contrib depending on your environment)
+- PCL, Eigen, cv_bridge
 
 Highlights
 ----------
@@ -45,6 +51,7 @@ Build:
 Run:
 
     ros2 launch intensity_lidar_odometry velocity_run.py
+
 
 Topics
 ------
