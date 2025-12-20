@@ -138,16 +138,25 @@ OdometryNode::OdometryNode(const rclcpp::NodeOptions & options)
   use_median_filter_ = this->declare_parameter<bool>("use_median_filter", true);
   use_rate_limter_ = this->declare_parameter<bool>("use_rate_limter", true);
 
+  max_velocity_limt_= this->declare_parameter<double>("max_velocity_limt", 0.5);
+  acc_var_threshold_= this->declare_parameter<double>("acc_var_threshold", 0.5);
+  yaw_rate_var_threshold_= this->declare_parameter<double>("yaw_rate_var_threshold", 0.5);
+  v_threshold_= this->declare_parameter<double>("v_threshold", 0.5);
+
+  acc_window_size_ = this->declare_parameter("acc_window_size", 1500);
+  yaw_rate_window_size_ = this->declare_parameter("yaw_rate_window_size", 1500);
+
 
   // ==== サブスクライバ ====
   cloud_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
     pointcloud_topic_, rclcpp::SensorDataQoS(),
     std::bind(&OdometryNode::cloudCallback, this, std::placeholders::_1));
+  imu_sub_ = this->create_subscription<sensor_msgs::msg::Imu>(
+    imu_topic_, rclcpp::SensorDataQoS(),
+    std::bind(&OdometryNode::imuCallback, this, std::placeholders::_1));
+
 
   if (deskew_enabled_) {
-    imu_sub_ = this->create_subscription<sensor_msgs::msg::Imu>(
-      imu_topic_, rclcpp::SensorDataQoS(),
-      std::bind(&OdometryNode::imuCallback, this, std::placeholders::_1));
     RCLCPP_INFO(this->get_logger(), "Deskew enabled: subscribing IMU.");
   } else {
     RCLCPP_INFO(this->get_logger(), "Deskew disabled: IMU subscription is OFF.");
@@ -195,6 +204,19 @@ void OdometryNode::imuCallback(const sensor_msgs::msg::Imu::SharedPtr msg)
     } else {
       break;
     }
+  }
+  // data buffer for stop judge
+  double acc = msg->linear_acceleration.x;
+  double yaw_rate = msg->angular_velocity.z;
+
+  acc_buffer_.push_back(acc);
+  if (acc_buffer_.size() > acc_window_size_) {
+    acc_buffer_.pop_front();
+  }
+
+  yaw_rate_buffer_.push_back(yaw_rate);
+  if (yaw_rate_buffer_.size() > yaw_rate_window_size_) {
+    yaw_rate_buffer_.pop_front();
   }
 }
 
@@ -1344,6 +1366,8 @@ double OdometryNode::postprocess(const Eigen::Matrix4d & T_prev_curr,double dt)
 
     velocity_lidar_temp_=velocity_lidar;
 
+    speed_limiter(velocity_lidar);
+
     return velocity_lidar;
 }
 
@@ -1517,6 +1541,34 @@ double OdometryNode::low_pass(double y,double u,double dt,double time_constant)
 
     return filtered;
 }
+void OdometryNode::speed_limiter(double &v)
+{
+  // kalman fileter output is limited when vehicle velocity is extremely low.
 
+  if(isStopped(v)==true) v=0.0;
+
+  if(v>max_velocity_limt_) v=max_velocity_limt_;
+
+}
+bool OdometryNode::isStopped(double v)
+{
+  if (acc_buffer_.size() < acc_window_size_&&yaw_rate_buffer_.size() < yaw_rate_window_size_) return false;
+
+  double mean = std::accumulate(acc_buffer_.begin(), acc_buffer_.end(), 0.0) / acc_buffer_.size();
+  double var = 0.0;
+  for (const auto& a : acc_buffer_) {
+    var += (a - mean) * (a - mean);
+  }
+  var /= acc_buffer_.size();
+
+  double mean_yaw_rate = std::accumulate(yaw_rate_buffer_.begin(), yaw_rate_buffer_.end(), 0.0) / yaw_rate_buffer_.size();
+  double var_yaw_rate = 0.0;
+  for (const auto& a : yaw_rate_buffer_) {
+    var_yaw_rate += (a - mean_yaw_rate) * (a - mean_yaw_rate);
+  }
+  var_yaw_rate /= yaw_rate_buffer_.size();
+
+  return (var < acc_var_threshold_) && (var_yaw_rate < yaw_rate_var_threshold_) && (v < v_threshold_);
+}
 
 }  // namespace intensity_lidar_odometry

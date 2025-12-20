@@ -14,14 +14,12 @@ find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 
-# ★ search を追加
 find_package(PCL REQUIRED COMPONENTS common io filters search)
 
 find_package(OpenCV REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(cv_bridge REQUIRED)
 
-# include_directories でも動きますが、ターゲット毎に設定する方が安全
 include_directories(
   include
   ${PCL_INCLUDE_DIRS}
@@ -29,7 +27,6 @@ include_directories(
   ${EIGEN3_INCLUDE_DIR}
 )
 
-# ★ ここではグローバルに PCL_DEFINITIONS を入れている
 add_definitions(${PCL_DEFINITIONS})
 
 set(SRC_FILES
@@ -48,7 +45,6 @@ ament_target_dependencies(${PROJECT_NAME}
   cv_bridge
 )
 
-# ★ ここで PCL_NO_PRECOMPILE を明示的に追加
 target_compile_definitions(${PROJECT_NAME}
   PRIVATE
     PCL_NO_PRECOMPILE

@@ -3,13 +3,11 @@
   <name>intensity_lidar_odometry</name>
   <version>0.1.0</version>
   <description>
-    High-precision intensity-based LiDAR odometry (IO) for tunnel environments:
-    radiometric correction + AKAZE/SIFT feature matching + LK photometric refinement,
-    with optional IMU-based rotational deskew, enhanced preprocessing, and debug intensity image output.
+    intensity-based LiDAR odometry (IO)
   </description>
 
-  <maintainer email="you@example.com">Your Name</maintainer>
-  <license>BSD-3-Clause</license>
+  <maintainer email="you@example.com">KariControl</maintainer>
+  <license>Apache License 2.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 

@@ -183,7 +183,10 @@ private:
 
   double postprocess(const Eigen::Matrix4d & T_prev_curr,double dt);
 
-   double low_pass(double y,double u,double dt,double time_constant);
+  double low_pass(double y,double u,double dt,double time_constant);
+
+  void speed_limiter(double &v);
+  bool isStopped(double v);
 
   // ==== 内部状態 ====
   bool has_prev_;
@@ -287,6 +290,13 @@ private:
   bool use_rate_limter_;
   double prev_velocity_;
   double time_const_;
+  double max_velocity_limt_;
+  std::deque<double> acc_buffer_;
+  std::deque<double> yaw_rate_buffer_;  
+  size_t acc_window_size_, yaw_rate_window_size_;
+  double acc_var_threshold_, yaw_rate_var_threshold_,v_threshold_;
+  bool stop_flag_;
+
 
     // ==== ROS I/F ====
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;

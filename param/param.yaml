@@ -19,7 +19,7 @@
     feature_type: sift          # or "sift"
     max_features: 2000
 
-    deskew_enabled: false        # トンネルでヨーが少ないならOFFでも可
+    deskew_enabled: true        # トンネルでヨーが少ないならOFFでも可
     imu_buffer_duration_sec: 5.0
 
     time_field_name: time
@@ -72,6 +72,13 @@
     use_rate_limter: true
     use_median_filter: true
     time_const: 0.05
+    max_velocity_limt: 20.0
+    v_threshold: 0.15
+    acc_window_size: 100
+    yaw_rate_window_size: 100
+    velocity_window_size: 5
+    acc_var_threshold: 0.08
+    yaw_rate_var_threshold: 0.08 
     
     # --- デバッグ画像 ---
     publish_debug_image: true
